@@ -1,91 +1,99 @@
-import socket, struct, json, threading
+import socket
+import struct
+import json
+import threading
 
-agentes_conectados = {}
+# Dicionário global para armazenar agentes conectados { "Endereço": socket_obj }
+agentes_ativos = {}
 
-def handle_agente(conn, addr):
-    ip_agente = addr[0]
-    print(f"\n[+] Novo agente registrado: {ip_agente}")
-    agentes_conectados[ip_agente] = conn
+def tratar_comunicacao(conn, comando, param=None):
     try:
-        while True:
-            if conn.fileno() == -1: break # Conexão fechada
-    except:
-        pass
-    del agentes_conectados[ip_agente]
-    print(f"\n[-] Agente {ip_agente} saiu.")
-
-def enviar_comando(ip, comando, param=None):
-    if ip not in agentes_conectados:
-        print("Agente não encontrado.")
-        return
-
-    conn = agentes_conectados[ip]
-    try:
-        # Envia comando (1 byte)
-        conn.send(comando.encode('utf-8'))
+        # 1. Enviar o comando (1 byte)
+        conn.sendall(comando.encode('utf-8'))
         
-        # Se for comando 'P', envia o PID em 4 bytes
+        # 2. Se for comando 'P', enviar o PID (4 bytes)
         if comando == 'P' and param:
-            conn.send(struct.pack('!I', int(param)))
+            conn.sendall(struct.pack('!I', int(param)))
 
-        # Recebe o tamanho da resposta (4 bytes)
+        # 3. RECEBER O TAMANHO (Exatamente 4 bytes)
         raw_size = conn.recv(4)
-        if not raw_size: return
+        if not raw_size: return {"erro": "Agente desconectado"}
+            
         size = struct.unpack('!I', raw_size)[0]
 
-        # Recebe o JSON completo baseado no tamanho
+        # 4. RECEBER O JSON
         data = b""
         while len(data) < size:
-            packet = conn.recv(size - len(data))
-            if not packet: break
-            data += packet
-        
+            chunk = conn.recv(min(size - len(data), 4096))
+            if not chunk: break
+            data += chunk
+            
         return json.loads(data.decode('utf-8'))
     except Exception as e:
-        print(f"Erro na comunicação: {e}")
-        return None
+        return {"erro": str(e)}
 
-def menu_interativo():
-    while True:
-        print("\n--- GERENTE DE AGENTES ---")
-        print(f"Agentes ativos: {list(agentes_conectados.keys())}")
-        print("Comandos: G (Geral), P (Proc Específico), C (Top CPU), M (Top Mem), H (Hardware), Q (Sair)")
-        
-        escolha = input("Selecione [Comando] [IP] (ex: G 192.168.1.5): ").split()
-        if not escolha: continue
-        
-        cmd = escolha[0].upper()
-        if cmd == 'Q': break
-        
-        if len(escolha) < 2:
-            print("Formato inválido. Use: COMANDO IP")
-            continue
-            
-        target_ip = escolha[1]
-        
-        if cmd == 'P':
-            pid = input("Digite o PID: ")
-            res = enviar_comando(target_ip, cmd, pid)
-        else:
-            res = enviar_comando(target_ip, cmd)
-            
-        print(json.dumps(res, indent=4))
-
-# Thread para aceitar conexões de agentes
-def accept_connections():
-    
-    MANAGER_IP = "192.168.1.188"
-    PORT = 45678
+def aguardar_agentes():
+    """Thread que fica aceitando novas conexões de agentes"""
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.bind((MANAGER_IP, PORT))
-    server.listen()
-    print(f"Servidor gerente rodando em {MANAGER_IP}:{PORT}")
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(('0.0.0.0', 45678)) # O gerente ouve na porta 45678
+    server.listen(10)
+    
     while True:
         conn, addr = server.accept()
-        thread = threading.Thread(target=handle_agente, args=(conn, addr), daemon=True)
-        thread.start()
+        id_agente = f"{addr[0]}:{addr[1]}"
+        agentes_ativos[id_agente] = conn
+        print(f"\n[+] Novo Agente conectado: {id_agente}")
+        print("Pressione ENTER para atualizar o menu...")
+
+def iniciar_gerente():
+    # Inicia a thread de escuta em background
+    thread_escuta = threading.Thread(target=aguardar_agentes, daemon=True)
+    thread_escuta.start()
+
+    print("[*] Gerente iniciado. Aguardando agentes se reportarem...")
+
+    while True:
+        if not agentes_ativos:
+            input("\nNenhum agente conectado. Pressione ENTER para verificar novamente...")
+            continue
+
+        print("\n--- AGENTES CONECTADOS ---")
+        lista_ips = list(agentes_ativos.keys())
+        for i, ip in enumerate(lista_ips):
+            print(f"[{i}] {ip}")
+        
+        try:
+            alvo = input("\nEscolha o índice do agente (ou 'S' para sair): ")
+            if alvo.upper() == 'S': break
+            
+            idx = int(alvo)
+            ip_escolhido = lista_ips[idx]
+            sock = agentes_ativos[ip_escolhido]
+
+            print(f"\nMenu ({ip_escolhido}): [G]eral, [P]rocesso, [C]PU, [M]emoria, [H]ardware, [V]oltar")
+            opcao = input("Escolha: ").upper()
+
+            if opcao == 'V': continue
+            
+            param = None
+            if opcao == 'P':
+                param = input("Digite o PID: ")
+
+            resultado = tratar_comunicacao(sock, opcao, param)
+            
+            # Se der erro de conexão, remove o agente da lista
+            if isinstance(resultado, dict) and "erro" in resultado:
+                print(f"[-] Erro: {resultado['erro']}. Removendo agente.")
+                del agentes_ativos[ip_escolhido]
+            else:
+                print("\n--- RESPOSTA ---")
+                print(json.dumps(resultado, indent=4))
+
+        except (ValueError, IndexError):
+            print("Seleção inválida.")
+        except Exception as e:
+            print(f"Ocorreu um erro: {e}")
 
 if __name__ == "__main__":
-    # Inicia escuta em background
-    threading.Thread(target=accept_connections, daemon=True).start()
-    menu_interativo()
+    iniciar_gerente()
